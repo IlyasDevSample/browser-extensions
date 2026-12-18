@@ -117,22 +117,92 @@
     return n;
   }
 
-  // Return the element whose text is under the cursor, or null (images, videos, empty space).
-  function textElement(e) {
-    var t = e.target;
-    if (t && t.nodeType === 1 && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName)) return t;
-    var r = document.caretRangeFromPoint && document.caretRangeFromPoint(e.clientX, e.clientY);
-    var n = r && r.startContainer;
-    if (!n || n.nodeType !== 3 || !n.textContent.trim()) return null;
-    var range = document.createRange();
-    range.selectNodeContents(n);
-    var rects = range.getClientRects();
+  // Is the point (x, y) over the rendered glyphs of text node n?
+  var probe = document.createRange();
+  function hitText(n, x, y) {
+    if (!n || n.nodeType !== 3 || !n.textContent.trim()) return false;
+    probe.selectNodeContents(n);
+    var rects = probe.getClientRects();
     for (var i = 0; i < rects.length; i++) {
       var b = rects[i];
-      if (e.clientX >= b.left && e.clientX <= b.right && e.clientY >= b.top && e.clientY <= b.bottom) {
-        return n.parentElement;
-      }
+      if (x >= b.left - 1 && x <= b.right + 1 && y >= b.top - 1 && y <= b.bottom + 1) return true;
     }
+    return false;
+  }
+
+  function up(n) { return n.parentNode && n.parentNode.nodeType === 11 ? n.parentNode.host : n.parentNode; }
+
+  // Element that styles text node n. Skips boxless wrappers (display:contents, e.g. <slot>)
+  // so the highlight has a real rectangle; font properties are inherited through them anyway.
+  function parentOf(n) {
+    var p = up(n);
+    while (p && p.nodeType === 1 && getComputedStyle(p).display === 'contents' && up(p) && up(p).nodeType === 1) p = up(p);
+    return p && p.nodeType === 1 ? p : null;
+  }
+
+  // Elements under the point, descending into open shadow roots (web components such as Lit/Stencil).
+  function deepElementsFromPoint(x, y) {
+    var out = [], roots = [];
+    var list = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];
+    var el = list[0];
+    while (el && el.shadowRoot && roots.indexOf(el.shadowRoot) === -1) {
+      roots.push(el.shadowRoot);
+      var inner = el.shadowRoot.elementsFromPoint ? el.shadowRoot.elementsFromPoint(x, y) : [];
+      for (var i = inner.length - 1; i >= 0; i--) if (out.indexOf(inner[i]) === -1) out.unshift(inner[i]);
+      if (!inner[0] || inner[0] === el) break;
+      el = inner[0];
+    }
+    for (var j = 0; j < list.length; j++) if (out.indexOf(list[j]) === -1) out.push(list[j]);
+    return { els: out, roots: roots };
+  }
+
+  function caretNode(x, y, roots) {
+    if (document.caretPositionFromPoint) {
+      var p;
+      try { p = document.caretPositionFromPoint(x, y, { shadowRoots: roots }); }
+      catch (e) { p = document.caretPositionFromPoint(x, y); }
+      if (p && p.offsetNode) return p.offsetNode;
+    }
+    var r = document.caretRangeFromPoint && document.caretRangeFromPoint(x, y);
+    return r && r.startContainer;
+  }
+
+  // Search text nodes inside el, including nested open shadow roots (bounded, so big containers stay cheap).
+  function textIn(el, x, y) {
+    var b = el.getBoundingClientRect();
+    if (b.width && b.height && (x < b.left || x > b.right || y < b.top || y > b.bottom)) return null;
+    var stack = [el], seen = 0;
+    while (stack.length && seen < 400) {
+      var n = stack.pop(); seen++;
+      if (n.nodeType === 3) { if (hitText(n, x, y)) return parentOf(n); continue; }
+      if (n.nodeType !== 1 && n.nodeType !== 11) continue;
+      if (n.nodeType === 1 && /^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT)$/.test(n.tagName)) continue;
+      for (var c = n.lastChild; c; c = c.previousSibling) stack.push(c);
+      if (n.shadowRoot) stack.push(n.shadowRoot);
+    }
+    return null;
+  }
+
+  // Return the element whose text is under the cursor, or null (images, videos, empty space).
+  // t is the real event target (composedPath()[0], so it reaches inside open shadow roots).
+  function textElement(t, x, y) {
+    var deep = deepElementsFromPoint(x, y);
+    // 1. fast path: caret hit test (pierces the shadow roots found above)
+    var n = caretNode(x, y, deep.roots);
+    if (hitText(n, x, y)) return parentOf(n);
+    // 2. fallback for text that the caret API misses: user-select:none (toggle/switch labels),
+    //    pointer-events:none, text inside shadow DOM or slot fallback content
+    var cands = [t].concat(deep.els);
+    var tried = 0;
+    for (var i = 0; i < cands.length && tried < 6; i++) {
+      var c = cands[i];
+      if (!c || c.nodeType !== 1 || c === host || c === document.documentElement || c === document.body) continue;
+      tried++;
+      var found = textIn(c, x, y);
+      if (found) return found;
+    }
+    // 3. form controls (their text is not in the DOM)
+    if (t && t.nodeType === 1 && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName)) return t;
     return null;
   }
 
@@ -272,9 +342,25 @@
     return path.indexOf(host) !== -1;
   }
 
+  function target(e) {
+    var path = e.composedPath ? e.composedPath() : [];
+    return path[0] || e.target;
+  }
+
+  // mousemove fires far more often than frames are drawn: handle at most one per frame
+  var pending = null, frame = 0;
   function onMove(e) {
-    if (ours(e)) { tip.style.display = 'none'; hl.style.display = 'none'; current = null; return; }
-    var el = textElement(e);
+    if (ours(e)) { pending = null; onLeave(); return; }
+    // composedPath() is only valid during dispatch, so capture it now
+    pending = { t: target(e), x: e.clientX, y: e.clientY };
+    if (!frame) frame = requestAnimationFrame(update);
+  }
+
+  function update() {
+    frame = 0;
+    var m = pending; pending = null;
+    if (!m) return;
+    var el = textElement(m.t, m.x, m.y);
     if (!el) { onLeave(); return; }
     if (el !== current) {
       current = el;
@@ -284,10 +370,10 @@
         'px;width:' + r.width + 'px;height:' + r.height + 'px';
     }
     tip.style.display = 'block';
-    var tx = e.clientX + 14, ty = e.clientY + 18;
+    var tx = m.x + 14, ty = m.y + 18;
     var tw = tip.offsetWidth, th = tip.offsetHeight;
-    if (tx + tw > document.documentElement.clientWidth - 4) tx = e.clientX - tw - 10;
-    if (ty + th > window.innerHeight - 4) ty = e.clientY - th - 10;
+    if (tx + tw > document.documentElement.clientWidth - 4) tx = m.x - tw - 10;
+    if (ty + th > window.innerHeight - 4) ty = m.y - th - 10;
     tip.style.left = tx + 'px'; tip.style.top = ty + 'px';
   }
 
@@ -303,7 +389,7 @@
       return;
     }
     swallow(e);
-    var el = textElement(e);
+    var el = textElement(target(e), e.clientX, e.clientY);
     if (el) pin(el, e.clientX, e.clientY);
   }
 
@@ -311,7 +397,7 @@
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); destroy(); }
   }
 
-  function onLeave() { tip.style.display = 'none'; hl.style.display = 'none'; current = null; }
+  function onLeave() { pending = null; tip.style.display = 'none'; hl.style.display = 'none'; current = null; }
 
   document.addEventListener('mousemove', onMove, true);
   document.addEventListener('click', onClick, true);
@@ -321,6 +407,7 @@
   document.documentElement.addEventListener('mouseleave', onLeave);
 
   function destroy() {
+    if (frame) cancelAnimationFrame(frame);
     document.removeEventListener('mousemove', onMove, true);
     document.removeEventListener('click', onClick, true);
     document.removeEventListener('mousedown', swallow, true);
